@@ -47,7 +47,7 @@ luci-i18n-package-manager-zh-cn
 luci-compat
 luci-lua-runtime
 ucode-mod-lua
-!dnsmasq-full
+# !dnsmasq-full
 !dnsmasq_full_ipset
 dnsmasq
 ip-full
