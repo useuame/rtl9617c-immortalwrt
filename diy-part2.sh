@@ -58,3 +58,21 @@ fi
 echo "=========================================="
 echo "diy-part2.sh 完成"
 echo "=========================================="
+
+# ---------------------------------------------------------
+# 3. 让 rust 包在编译期允许联网获取 crates
+#    shadowsocks-rust 1.25.0 的 Cargo.lock 新增了 bloomfilter，
+#    而 include/rust-package.mk 默认给 cargo 传 --offline，
+#    离线缓存里没有该 crate 时直接报
+#    error: no matching package named bloomfilter found。
+#    这里清空 CARGO_PKG_ARGS，让 cargo 正常联网解析（--locked 仍保留）。
+# ---------------------------------------------------------
+RUSTMK="include/rust-package.mk"
+
+if [ -f "$RUSTMK" ]; then
+  sed -i 's/^CARGO_PKG_ARGS.*$/CARGO_PKG_ARGS = /' "$RUSTMK"
+  echo "✅ rust-package.mk: 已移除 cargo --offline"
+  grep -n '^CARGO_PKG_ARGS' "$RUSTMK" || true
+else
+  echo "::warning::未找到 $RUSTMK，rust 包仍将离线编译"
+fi
