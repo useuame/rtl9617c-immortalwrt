@@ -76,3 +76,26 @@ if [ -f "$RUSTMK" ]; then
 else
   echo "::warning::未找到 $RUSTMK，rust 包仍将离线编译"
 fi
+
+# ---------------------------------------------------------
+# 4. shadowsocks-rust 动态链接 libstd，补 +libstd-rust 依赖
+#    passwall 源的 Makefile 只写了 RUST_ARCH_DEPENDS，缺 provider，
+#    并行编译时会报：
+#    Package shadowsocks-rust-sslocal is missing dependencies for the
+#    following libraries: libstd-<hash>.so
+# ---------------------------------------------------------
+SSMKS=$(find package feeds -path "*shadowsocks-rust/Makefile" 2>/dev/null || true)
+
+if [ -z "$SSMKS" ]; then
+  echo "::warning::没找到 shadowsocks-rust/Makefile，跳过 libstd-rust 依赖补丁"
+else
+  for SSMK in $SSMKS; do
+    if grep -q 'DEPENDS:=.*libstd-rust' "$SSMK"; then
+      echo "✅ 已含 +libstd-rust: $SSMK"
+    else
+      sed -i '0,/DEPENDS:=/s|DEPENDS:=\(.*\)|DEPENDS:=\1 +libstd-rust|' "$SSMK"
+      echo "✅ 追加 +libstd-rust: $SSMK"
+    fi
+    grep -n 'DEPENDS:=' "$SSMK" | head -n 3 || true
+  done
+fi
