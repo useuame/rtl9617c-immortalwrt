@@ -99,3 +99,24 @@ else
     grep -n 'DEPENDS:=' "$SSMK" | head -n 3 || true
   done
 fi
+# ---------------------------------------------------------
+# 5. 放行 dnsmasq-full（PassWall2 场景必需）
+#    .github/required-packages.txt 里有 !dnsmasq-full 的防撞车守卫，
+#    但 PassWall2 的 defconfig 一定会启用 dnsmasq-full，
+#    于是「校验关键包」步骤会因 ! 前缀判定失败而中止构建。
+#    这里在编译期把它注释掉（幂等）：
+#      → 本 fork 不必改动 required-packages.txt，
+#        与上游保持零差异，上游改这个文件时自动合并不会冲突。
+# ---------------------------------------------------------
+REQ="${GITHUB_WORKSPACE:?GITHUB_WORKSPACE 未设置}/.github/required-packages.txt"
+
+if [ -f "$REQ" ]; then
+  if grep -qE '^!dnsmasq-full$' "$REQ"; then
+    sed -i 's/^!dnsmasq-full$/# !dnsmasq-full/' "$REQ"
+    echo "✅ required-packages.txt: 已注释 !dnsmasq-full（放行 dnsmasq-full）"
+  else
+    echo "✅ required-packages.txt: !dnsmasq-full 已是注释/缺失状态，无需改动"
+  fi
+else
+  echo "::warning::未找到 $REQ，跳过 dnsmasq-full 守卫处理"
+fi
