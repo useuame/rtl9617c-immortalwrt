@@ -1,0 +1,170 @@
+# 自动同步 Quens 上游 + 按固定插件组合构建固件
+#
+# 触发方式：
+#   1) 定时：每天北京时间 03:00 检查一次，只有「距上次成功构建满 10 天」才真正执行
+#   2) 手动：Actions 页面点 Run workflow，立即执行，不看 10 天间隔
+#
+# 做的事：
+#   1. 把 Quens/rtl9617c-immortalwrt:master 合并进本 fork 的 master
+#      （合并 = 保留本 fork 的本地补丁；绝不会重置分支）
+#   2. 校验 diy-part2.sh 里的三处本地补丁还在
+#   3. 推送合并结果
+#   4. 用固定参数触发 Taurus Builder (Quens)：all 全机型 + PassWall2，去掉 QoS/IPTV/FXS
+#
+# 注意：本工作流推送用的是 GITHUB_TOKEN，不会触发其它 push 型工作流。
+
+name: 自动同步 Quens 并构建
+
+on:
+  schedule:
+    # UTC 19:00 = 北京时间次日 03:00
+    - cron: '0 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: quens-sync-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: Quens/rtl9617c-immortalwrt
+  BRANCH: master
+  BUILD_WORKFLOW: taurus-builder-quens.yml
+  AUTO_RESOLVE_FILE: .github/required-packages.txt
+
+jobs:
+  gate:
+    name: 判断是否需要执行
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+    steps:
+      - name: 距上次成功构建是否已满 10 天
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "手动触发 → 直接执行"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          LAST=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$BUILD_WORKFLOW" \
+                   --status success --limit 1 --json createdAt --jq '.[0].createdAt // empty')
+          if [ -z "$LAST" ]; then
+            echo "没有历史成功构建记录 → 执行"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          DAYS=$(( ( $(date +%s) - $(date -d "$LAST" +%s) ) / 86400 ))
+          echo "上次成功构建：$LAST（距今 ${DAYS} 天）"
+          if [ "$DAYS" -ge 10 ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::距上次成功构建不足 10 天，本次跳过"
+          fi
+
+  sync:
+    name: 合并上游 Quens
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出 master
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BRANCH }}
+          fetch-depth: 0
+
+      - name: 合并上游
+        run: |
+          set -euo pipefail
+          git config user.name  "quens-sync-bot"
+          git config user.email "quens-sync-bot@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null || \
+            git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "${BRANCH}"
+          UP=$(git rev-parse "upstream/${BRANCH}")
+          echo "上游最新提交：$UP"
+          if git merge-base --is-ancestor "$UP" HEAD; then
+            echo "✅ 已经包含上游全部提交，无需合并"
+            exit 0
+          fi
+          if git merge --no-edit "$UP"; then
+            echo "✅ 已合并上游，现在 HEAD = $(git rev-parse --short HEAD)"
+            exit 0
+          fi
+          CONFLICTS=$(git diff --name-only --diff-filter=U || true)
+          echo "冲突文件："; echo "$CONFLICTS"
+          UNSAFE=$(echo "$CONFLICTS" | grep -v "^${AUTO_RESOLVE_FILE}$" || true)
+          if [ -n "$UNSAFE" ]; then
+            echo "::error::除 ${AUTO_RESOLVE_FILE} 之外的文件也冲突了，已中止合并。请人工处理后手动运行本工作流。"
+            git merge --abort || true
+            exit 1
+          fi
+          echo "仅 ${AUTO_RESOLVE_FILE} 冲突 → 采用上游版本（本地对该文件的改动已由 diy-part2.sh 编译期处理）"
+          git checkout --theirs -- "${AUTO_RESOLVE_FILE}"
+          git add "${AUTO_RESOLVE_FILE}"
+          git commit --no-edit
+          echo "✅ 冲突已自动解决，HEAD = $(git rev-parse --short HEAD)"
+
+      - name: 校验本地补丁仍在
+        run: |
+          set -euo pipefail
+          for M in "允许联网获取 crates" "补 +libstd-rust" "放行 dnsmasq-full"; do
+            if grep -q "$M" diy-part2.sh; then
+              echo "✅ 补丁在位：$M"
+            else
+              echo "::error::diy-part2.sh 里缺少补丁「$M」，可能被上游覆盖。已停止，不会编出不对的固件。"
+              exit 1
+            fi
+          done
+
+      - name: 推送合并结果
+        run: |
+          set -euo pipefail
+          git push origin "HEAD:${BRANCH}"
+
+  build:
+    name: 触发固件构建
+    needs: [gate, sync]
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 用固定参数触发 Taurus Builder (Quens)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh workflow run "$BUILD_WORKFLOW" --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" \
+            -f soc=taurus \
+            -f profile=all \
+            -f config_file=auto \
+            -f argon_ref=master \
+            -f upload_release=true \
+            -f reuse_toolchain=true \
+            -f enable_ccache=true \
+            -f use_rust_prebuilt=true \
+            -f openclash=false \
+            -f passwall2=true \
+            -f mosdns=false \
+            -f lucky=false \
+            -f wireguard=false \
+            -f rtl9617c_pon=true \
+            -f rtl9617c_pe=true \
+            -f rtl9617c_qos_v2=false \
+            -f rtl9617c_qos_v1=false \
+            -f rtl9617c_iptv_v2=false \
+            -f rtl9617c_multiwan=false \
+            -f rtl9617c_status_temp=true \
+            -f rtl9617c_fttr=true \
+            -f rtl9617c_fxs=false
+          echo "已提交构建任务，参数：all 全机型 / PassWall2 / 无 QoS / 无 IPTV / 无 FXS"
+          sleep 10
+          gh run list --repo "$GITHUB_REPOSITORY" --workflow "$BUILD_WORKFLOW" --limit 1 \
+            --json databaseId,status,url,headSha,createdAt | tee -a "$GITHUB_STEP_SUMMARY"
